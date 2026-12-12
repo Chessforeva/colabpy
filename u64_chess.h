@@ -29,6 +29,20 @@
 
 Compilers ok: gcc, clang, MS Visual Studio C++
 ---------------------------------------------
+
+    Bugfix notes (u64_chess.h v.1.0 with 3 fixes):
+
+    1. addMove: a quiet move onto the en-passant square (e.g. a knight to d6
+       after d7-d5) was flagged as a capture. Only a pawn landing there is
+       an en-passant capture now.
+    2. addMove, addCastleMove: OCC was stale after en-passant (captured pawn
+       stayed in it) and after castling (old king/rook squares). This allowed
+       illegal en-passant captures that expose the own king along a rank,
+       and could miss the check+ flag after castling. perft is exact now.
+    3. SetByFEN: read past the end of the string on a shortened FEN such as
+       "7R/1B1N4/8/3r4/1K2k3/8/5Q2/8 w", and did not reset castling rights,
+       en-passant square and undo pointer on early exit. Fixed.
+---------------------------------------------
 */
 
 //
@@ -634,12 +648,13 @@ void addMove( U64 mo ) {
 
         if(ToMove) {               // black
             mg_sqA = trail0(BK);
-            if(EWOCC & mg_to) {
+            if((WOCC & mg_to) || ((mg_to==ENPSQ) && (mg_ty==12))) {
                 mg_fC = 1;
                 mg_sQ=WQ; mg_sR=WR; mg_sB=WB; mg_sN=WN; mg_sP=WP;   // save
                 WQ &= mg_nt; WR &= mg_nt; WB &= mg_nt; WN &= mg_nt; WP &= mg_nt;
                 if((mg_to==ENPSQ) && (mg_ty==12)) {
                     WP &= ~(ENPSQ<<8);
+                    OCC &= ~(ENPSQ<<8);     // captured pawn leaves the board
                     mg_fE = 16;
                     }
                 mg_tc=( WR!=mg_sR?1: (WB!=mg_sB?2 :(WN!=mg_sN?3 :(WP!=mg_sP?4: 0))));
@@ -713,12 +728,13 @@ void addMove( U64 mo ) {
             }
         else {                      // white
             mg_sqA = trail0(WK);
-            if(EBOCC & mg_to) {
+            if((BOCC & mg_to) || ((mg_to==ENPSQ) && (mg_ty==4))) {
                 mg_fC = 1;
                 mg_sQ=BQ; mg_sR=BR; mg_sB=BB; mg_sN=BN; mg_sP=BP;   // save
                 BQ &= mg_nt; BR &= mg_nt; BB &= mg_nt; BN &= mg_nt; BP &= mg_nt;
                 if((mg_to==ENPSQ) && (mg_ty==4)) {
                     BP &= ~(ENPSQ>>8);
+                    OCC &= ~(ENPSQ>>8);     // captured pawn leaves the board
                     mg_fE = 16;
                     }
                 mg_tc=( BR!=mg_sR?9: (BB!=mg_sB?10 :(BN!=mg_sN?11 :(BP!=mg_sP?12: 8))));
@@ -804,6 +820,7 @@ void addMove( U64 mo ) {
 */
 void addCastleMove() {
 
+    U64 sOccC = OCC;        // save, restored below
     if(ToMove) {
         mg_sr=BR;
         mg_sk=BK;
@@ -816,6 +833,7 @@ void addCastleMove() {
         if(mg_sqA>mg_sq) { WK=64LL; WR^=128LL; WR|=32LL; }
         else { WK=4LL; WR^=1LL; WR|=8LL; }
         }
+    OCC = WK|WQ|WR|WB|WN|WP|BK|BQ|BR|BB|BN|BP;   // king and rook on new squares
     *(mg_po++) = mg_ty;
     *(mg_po++) = mg_sq;
     *(mg_po++)  =mg_sqA;
@@ -833,6 +851,7 @@ void addCastleMove() {
         WK=mg_sk;
         WR=mg_sr;
         }
+    OCC = sOccC;
 }
 
 /*
@@ -1156,6 +1175,13 @@ void SetByFEN( char *pos ) {
     WK=WQ=WR=WB=WN=WP=0LL;
     BK=BQ=BR=BB=BN=BP=0LL;
 
+    // defaults, in case the FEN is shortened as "7R/1B1N4/8/3r4/1K2k3/8/5Q2/8 w"
+    ToMove = 0;
+    CASTLES = 0LL;
+    ENPSQ = 0LL;
+    undo_p = undobuffer;
+    mg_po = mg_cnt = mg_uci_list;
+
         for(i=0;;i++)
         {
         c = pos[i];
@@ -1174,25 +1200,26 @@ void SetByFEN( char *pos ) {
                 if(x>6) { x=0; y--; } else x++;
                 }
         }
-        c = pos[++i];
-        ToMove = (c=='w'? 0: 1);
-        CASTLES = 0LL;
-        for(i+=2;;i++)
-        {
-        c = pos[i];
-        if(c==' ') break;
-        if(c==0) return;
-        if(c=='K') CASTLES|=castle_E1H1;
-        if(c=='Q') CASTLES|=castle_E1C1;
-        if(c=='k') CASTLES|=castle_E8H8;
-        if(c=='q') CASTLES|=castle_E8C8;
+    // here pos[i] is the space after pieces; every field below is optional
+    if(pos[i]==0 || pos[i+1]==0) return;
+    ToMove = (pos[i+1]=='w'? 0: 1);
+    i += 2;
+    if(pos[i]==' ') {
+        for(i++; pos[i] && pos[i]!=' '; i++) {
+            c = pos[i];
+            if(c=='K') CASTLES|=castle_E1H1;
+            if(c=='Q') CASTLES|=castle_E1C1;
+            if(c=='k') CASTLES|=castle_E8H8;
+            if(c=='q') CASTLES|=castle_E8C8;
         }
-        c = pos[++i];
-        ENPSQ = 0LL;
-        if((c!=0) && (c!='-')) {
-        sq = (((pos[i+1]-'1')<<3) | ((pos[i]-'a')&7));
-        ENPSQ = (1LL<<sq);
+        if(pos[i]==' ') {
+            i++;
+            if(pos[i]>='a' && pos[i]<='h' && pos[i+1]>='1' && pos[i+1]<='8') {
+                sq = (((pos[i+1]-'1')<<3) | (pos[i]-'a'));
+                ENPSQ = (1LL<<sq);
+            }
         }
+    }
 
     undo_p = undobuffer;
     mg_po = mg_cnt = mg_uci_list;
